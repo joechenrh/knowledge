@@ -1,0 +1,115 @@
+[
+  {
+    "name": "Check TiDB CPU before recommending DM config changes",
+    "symptoms": [
+      "DM replication lag is high",
+      "DM worker CPU is low (<10%)",
+      "Slow transaction warnings in dm-worker logs"
+    ],
+    "wrong_path": "Assuming DM config (multiple-rows, batch) is the root cause without checking downstream resource utilization",
+    "right_path": "Check TiDB CPU per node (sum(rate(process_cpu_seconds_total{job=~'.*tidb.*'}[5m])) by (instance)). If TiDB CPU is near its core count, TiDB SQL layer is saturated — no DM config change will help. The fix is scaling TiDB.",
+    "verification": "Compare TiDB CPU cores used vs total cores available. >80% = saturated.",
+    "source_ticket": "TCOC-4984"
+  },
+  {
+    "name": "DM worker CPU indicates where the bottleneck is",
+    "symptoms": [
+      "DM replication lag is high"
+    ],
+    "wrong_path": "Investigating DM config without first determining if DM itself is the bottleneck",
+    "right_path": "Check DM worker pod CPU first. If CPU <10%, DM is waiting on downstream (TiDB/TiKV). If CPU >50%, DM itself is the bottleneck (transform, parse). Direct investigation to the actual bottleneck layer.",
+    "verification": "DM pod CPU utilization panel. Low CPU + high lag = downstream bottleneck.",
+    "source_ticket": "TCOC-4984"
+  },
+  {
+    "name": "Diagnose multiple-rows / batch DML issues holistically",
+    "symptoms": [
+      "DM replication lag spikes during bulk DELETE/UPDATE/INSERT operations",
+      "DM DML QPS shows N-fold amplification (1 bulk op becomes N individual ops)",
+      "Replication QPS unchanged but lag increased",
+      "RCU already at maximum but lag persists"
+    ],
+    "wrong_path": "Blindly recommending multiple-rows=true without checking if it's already enabled (check Grafana 'replication transaction batch' panel first: statements≈1 means it's ON). Also: assuming per-row overhead when QPS is unchanged — stable QPS + rising lag points to per-transaction overhead (batch size, downstream latency, capacity), not per-row. Also: checking server-level config instead of task-level config (multiple-rows is a task config, not changeable via OPS portal UI).",
+    "right_path": "Step 1: Check Grafana 'replication transaction batch' panel — if statements≈1 and rows≈batch, multiple-rows is already ON. Step 2: If multiple-rows is OFF (statements >> 1, or Top SQL shows single-row INSERTs) and upstream uses bulk DML, enable syncers.global.multiple-rows=true (task-level config, requires stop+restart in Cloud DM). Step 3: If multiple-rows is already ON but lag persists with no resource bottleneck, reduce syncers.global.batch (e.g., from 100 to 50) — larger batches increase per-transaction commit latency when write traffic is heavy. Step 4: Compare actual QPS vs ideal QPS in Grafana — a large gap confirms downstream throughput bottleneck.",
+    "verification": "Grafana: replication transaction batch panel shows current state. Top SQL shows single-row vs batched INSERTs. After enabling multiple-rows or reducing batch size, DML QPS should improve and lag should decrease. Compare actual vs ideal QPS.",
+    "source_ticket": "TCOC-4984, TCOC-4233, TCOC-4932, TCOC-4422"
+  },
+  {
+    "name": "Separate lag patterns may have separate causes",
+    "symptoms": [
+      "Lag spikes at different times of day",
+      "Multiple distinct lag patterns"
+    ],
+    "wrong_path": "Attributing all lag patterns to a single root cause",
+    "right_path": "Investigate each lag pattern independently. Check TiKV write throughput and DM metrics for each time window separately. One pattern may be DM-related while another is a TiKV write hotspot or upstream burst.",
+    "verification": "Query TiKV write MBps and DM replication QPS for each distinct lag window. If TiKV writes spike but DM QPS doesn't change, the lag is TiKV-side, not DM.",
+    "source_ticket": "TCOC-4233"
+  },
+  {
+    "name": "QPS drops to exactly zero = DDL blocking, not gradual degradation",
+    "symptoms": [
+      "DM replication QPS drops to absolute zero suddenly",
+      "Lag grows linearly while QPS is zero",
+      "DM worker CPU and network usage drop to very low (idle/waiting state)",
+      "Upstream binlog position still advancing",
+      "Recovery appears to follow a pod restart (but restart is coincidental)"
+    ],
+    "wrong_path": "Considering OOM, config issues, or network problems when QPS drops to exactly zero. Also: restarting the DM worker pod — if it appears to fix the issue, it's likely a coincidence (the DDL finished around the same time). Do not attribute recovery to restart without checking DDL completion time.",
+    "right_path": "A sudden drop to exactly zero QPS is the signature of DDL blocking. DM flushes all DML jobs before executing a DDL, then blocks until the DDL completes on downstream TiDB. Check upstream binlog for DDL events (ALTER TABLE, MODIFY COLUMN, ADD INDEX) around the drop time. For large tables (100M+ rows), schema-change DDLs requiring reorg can block for 30-70+ minutes. DM will self-recover once the DDL completes — no manual intervention needed.",
+    "verification": "Check dm-worker logs for 'handle ddls' messages. Check TiDB ADMIN SHOW DDL JOBS for long-running DDLs overlapping the QPS-zero window. Verify QPS recovery time matches DDL completion time, NOT any manual restart time.",
+    "source_ticket": "TCOC-4705"
+  },
+  {
+    "name": "Duplicate entry on PRIMARY key = check binlog start position",
+    "symptoms": [
+      "Error 1062 (23000): Duplicate entry for PRIMARY key during DM sync",
+      "Duplicate key error on AUTO_INCREMENT column during binlog replication",
+      "DM task fails immediately or shortly after creation with duplicate errors"
+    ],
+    "wrong_path": "Deleting duplicate rows from downstream, or using handle-error skip to bypass the error. Both can cause data inconsistency. Also: assuming downstream data corruption without checking the task's starting binlog position.",
+    "right_path": "Check whether the DM task was configured with an explicit binlog-name/binlog-pos that points to an already-replicated position. Compare the task's starting position against the downstream checkpoint (dm_meta checkpoint table). If the configured position is earlier than the checkpoint, the task will replay already-applied events, causing duplicates. Fix: recreate the task without specifying a binlog position (let DM use checkpoint), or use the correct position from the checkpoint table.",
+    "verification": "Query dm_meta.<task>_syncer_checkpoint in downstream TiDB to find the last synced binlog position. Compare with the task's configured starting position. If starting position < checkpoint position, that confirms the root cause.",
+    "source_ticket": "TCOC-4501"
+  },
+  {
+    "name": "Error 8022 retry loop = optimistic txn conflict between DM workers, not downstream overload",
+    "symptoms": [
+      "DM sync delay spike during period of high downstream load",
+      "Error 8022 (HY000) 'KV error safe to retry' in DM logs — dozens of retries, not just 1-2",
+      "'trying to commit with smaller commit_ts than min_commit_ts' in TiKV logs",
+      "'context deadline exceeded' in DM logs after sustained retries",
+      "DM task auto-restarts and catches up quickly after the delay"
+    ],
+    "wrong_path": "Assuming downstream TiDB/TiKV is overloaded or slow. While high load is a contributing factor, the actual problem is transaction conflicts within DM's own syncer-task workers, not general downstream slowness. Also: attributing recovery to a manual pod restart when it's actually the retry timeout + auto-restart.",
+    "right_path": "Step 1: Search DM logs for 'unit process error' to identify the specific error type. Step 2: Count Error 8022 occurrences — a few are normal with optimistic txn, but continuous non-stop retries indicate a pathological conflict loop. Step 3: Check TiKV logs for 'commit_ts smaller than min_commit_ts' to confirm two DM connections are conflicting. Step 4: Verify via slowlog that only DM is writing DMLs (rule out external conflicts). Step 5: Check if affected tables have UNIQUE KEYs that differ between upstream and downstream (causality is computed from upstream schema). Step 6: Note that delay accumulates during the retry period, NOT after restart — understanding this timeline is critical.",
+    "verification": "Confirm Error 8022 count is abnormally high (dozens per batch cycle). Confirm delay buildup timeline matches the 8022 window. Confirm DM catches up quickly after auto-restart (proving transient conflict, not sustained load).",
+    "source_ticket": "TCOC-4117"
+  },
+  {
+    "name": "Duplicate entry + ER_KEY_NOT_FOUND = DM worker DML reordering on high-churn tables",
+    "symptoms": [
+      "Error 1062 (23000): Duplicate entry during binlog replication",
+      "ER_KEY_NOT_FOUND warnings immediately following the duplicate entry errors",
+      "Affected table has very high INSERT and DELETE frequency on the same keys",
+      "Errors appear shortly after safe-mode exits",
+      "No external writers to the downstream table besides DM"
+    ],
+    "wrong_path": "Investigating charset/collation mismatches, trailing space handling, or manual DML operations. Also: using handle-error skip — it masks the symptom but doesn't fix the reordering. Also: confusing with TCOC-4501 (wrong binlog position) — in this case the checkpoint advances normally, it's not a replay issue.",
+    "right_path": "Step 1: Check for ER_KEY_NOT_FOUND warnings alongside Error 1062 — this pattern confirms DELETE/INSERT reordering across workers. Step 2: Verify no external writes by checking TiDB access logs. Step 3: Check if errors correlate with safe-mode exit timing (errors masked during safe-mode, appear after). Step 4: Examine the table's DML pattern — high-frequency INSERT+DELETE on same keys triggers the issue. Step 5: Consider excluding the table from DM, or extending safe-mode duration as mitigation.",
+    "verification": "Confirm ER_KEY_NOT_FOUND appears right after Error 1062. Verify high INSERT+DELETE churn via TiDB statement stats. Confirm errors stop during safe-mode and resume after exit.",
+    "source_ticket": "TCOC-2795"
+  },
+  {
+    "name": "start-task pre-check truncates errors — use check-task for full output",
+    "symptoms": [
+      "DM start-task fails with pre-check errors",
+      "Displayed errors are only warnings (auto-increment, collation, PK mismatch) that seem non-fatal",
+      "Sharding table consistency check fails with 'column length mismatch'",
+      "Shard merge task with wildcard route rules"
+    ],
+    "wrong_path": "Focusing on the visible warnings in start-task output and trying to fix them individually. start-task truncates to 10 warnings and 10 errors — the real blocking errors may be hidden. Also: not checking whether wildcard route rules accidentally match unrelated tables into the same sharding group.",
+    "right_path": "Run 'check-task <task.yaml> --warn-cnt 100 --error-cnt 100' to get full untruncated pre-check output. Look for 'state: fail' entries. In sharding scenarios, check for 'column length mismatch' which indicates wildcard routes are matching unrelated tables (e.g., t_users* matching t_users_encryption_flag). Fix route-rules to use more specific patterns (e.g., t_users[0-9]* instead of t_users*).",
+    "verification": "After fixing route rules, run check-task again and confirm all sharding consistency checks pass with no 'state: fail' entries.",
+    "source_ticket": "GTOC-7667"
+  }
+]

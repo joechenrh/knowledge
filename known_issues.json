@@ -1,0 +1,106 @@
+[
+  {
+    "name": "DM requires binlog_row_image=FULL",
+    "category": "limitation",
+    "keywords": ["binlog_row_image", "MINIMAL", "wide table", "large binlog", "ErrBinlogNotLogColumn"],
+    "description": "DM precheck enforces binlog_row_image=FULL. It does not support MINIMAL. For wide tables with large binlog events, the only options are: scale TiDB, reduce column count upstream, or split wide tables.",
+    "workaround": "Do not set binlog_row_image=MINIMAL. See dm/checker and ErrBinlogNotLogColumn in dm/pkg/terror/error_list.go.",
+    "source_ticket": "TCOC-4984"
+  },
+  {
+    "name": "binlog_rows_query_log_events=ON causes Vector log collector saturation",
+    "category": "infrastructure",
+    "keywords": ["logs missing", "no DM log", "Vector CPU", "log collector", "binlog_rows_query_log_events", "Loki"],
+    "description": "When upstream MySQL has binlog_rows_query_log_events=ON, DM workers emit ~100k identical log lines per minute (Rows_query binlog event logs). This saturates the Vector log collector (DaemonSet) CPU, causing logs to appear missing in Clinic/Grafana/Loki. Log timestamps show increasing lag rather than complete absence.",
+    "workaround": "SET GLOBAL binlog_rows_query_log_events = OFF on upstream MySQL. Note: SET GLOBAL only affects new sessions; existing sessions retain session-level ON. Wait for reconnect or kill old sessions. Use performance_schema.variables_by_thread to find sessions still ON.",
+    "source_ticket": "TCOC-4963"
+  },
+  {
+    "name": "gh-ost manual RENAME breaks DM schema tracker",
+    "category": "known_bug",
+    "keywords": ["gh-ost", "ghost", "RENAME", "schema tracker", "cannot fetch downstream table schema", "online DDL", "_gho", "_ghc"],
+    "description": "When a customer manually RENAMEs gh-ost temp tables (_table_gho/_table_ghc) to non-standard names instead of DROPping them, DM tries to replicate the RENAME as a normal DDL. It fails with 'cannot fetch downstream table schema' because the target table doesn't exist in downstream TiDB.",
+    "workaround": "Create the target (renamed) table in downstream TiDB with the correct schema (matching original table before gh-ost ALTER), then resume DM task. After recovery, verify dm_meta.<task>_onlineddl has no stale entries. Advise: always DROP (not RENAME) gh-ost temp tables when cleaning up aborted operations.",
+    "source_ticket": "TCOC-4956"
+  },
+  {
+    "name": "Column count mismatch — use operate-schema to fix stale schema tracker",
+    "category": "known_bug",
+    "keywords": ["Column count doesn't match", "columns vs values", "operate-schema", "ErrCode:36027", "schema tracker", "binlog schema"],
+    "description": "DM sync fails with 'Column count doesn't match value count: N (columns) vs M (values)' when DM's internal schema tracker has a stale table definition that doesn't match the actual upstream binlog events. This typically happens when a DDL was skipped, applied out of order, or the schema tracker diverged from the real upstream schema.",
+    "workaround": "Use 'operate-schema get -s <source> -t <table>' to retrieve DM's current internal schema. Compare with actual upstream schema (SHOW CREATE TABLE). Use 'operate-schema set' to correct it to match upstream, then resume the task.",
+    "source_ticket": "TCOC-4304"
+  },
+  {
+    "name": "multiple-rows is a task-level config, not changeable via Cloud DM UI",
+    "category": "limitation",
+    "keywords": ["multiple-rows", "task config", "server config", "OPS portal", "Cloud DM", "syncers.global.multiple-rows"],
+    "description": "In TiDB Cloud DM, multiple-rows is a task-level configuration parameter, not a server-level one. It cannot be changed through the OPS portal UI. Changing it requires stopping the DM task, modifying the task config, and restarting. The code-level default is false, which contradicts documentation examples showing true.",
+    "workaround": "Stop the DM task, modify task config to set multiple-rows=true, restart the task. In Cloud DM, this requires backend/jumpserver access. The setting persists across pause/resume.",
+    "source_ticket": "TCOC-4422"
+  },
+  {
+    "name": "DM cannot replicate string 'null' into JSON columns",
+    "category": "known_bug",
+    "keywords": ["Invalid JSON text", "Error 3140", "22032", "JSON column", "null string", "json NOT NULL", "REPLACE INTO"],
+    "description": "When upstream MySQL binlog contains the string literal 'null' (as opposed to a proper JSON null) for a JSON-typed column, DM fails with Error 3140 'Invalid JSON text'. MySQL implicitly converts string 'null' to JSON null, but DM's binlog-to-SQL conversion does not perform this cast.",
+    "workaround": "Modify upstream application to write proper JSON null values instead of string 'null'. Or use DM binlog event filters to skip problematic events and fix data downstream manually. Decode binlog with mysqlbinlog at the reported position to confirm the string 'null' values.",
+    "source_ticket": "TCOC-3463"
+  },
+  {
+    "name": "tidb_enable_fast_create_table causes DM DDL retry failures",
+    "category": "known_bug",
+    "keywords": ["fast_create_table", "tidb_enable_fast_create_table", "Error 1146", "table not exists", "DDL retry", "DDL executed twice", "RENAME TABLE", "checkpoint not saved"],
+    "description": "When TiDB has tidb_enable_fast_create_table enabled (experimental in v8.1), newly created tables are not immediately visible to other TiDB nodes. This causes DML failures after CREATE TABLE, which prevents DM checkpoint saving, which causes DDL re-execution on retry. The DDL succeeds on first attempt but DM re-executes it from the unsaved checkpoint, failing with Error 1146 because the table was already renamed/altered.",
+    "workaround": "Skip the failed binlog entry with 'binlog skip <task-name>', then disable tidb_enable_fast_create_table for clusters running DM incremental replication. Verify DDL completed via mysql.tidb_ddl_history. Consider upgrading to TiDB v8.5 which improves DDL performance without this experimental feature.",
+    "source_ticket": "TCOC-4768"
+  },
+  {
+    "name": "DM reading from MySQL slave requires log_slave_updates=ON",
+    "category": "limitation",
+    "keywords": ["MySQL slave", "relay log", "log_slave_updates", "MIXED format", "STATEMENT format", "parse ddl", "DML as DDL", "checkpoint position older", "save point position", "mysql-bin vs relay-bin", "chain replication"],
+    "description": "When DM reads from a MySQL slave (not master), the slave must have log_slave_updates=ON. Without it, DM reads relay logs which contain raw master events in STATEMENT/MIXED format with the master's binlog position namespace. This causes: (1) DML misparse as DDL (DM sees Query events with UPDATE/INSERT SQL text and routes through DDL parser), and (2) checkpoint position mismatch (events reference master's mysql-bin.* while DM tracks slave's mysqld-relay-bin.*).",
+    "workaround": "Enable log_slave_updates=ON in MySQL slave my.cnf and restart MySQL. Configure DM to read from the slave's own binary logs (mysql-bin.*) rather than relay logs. The slave's binlog_format=ROW then applies to re-logged events.",
+    "source_ticket": "TCOC-1341"
+  },
+  {
+    "name": "MariaDB source causes DM physical import to hang at Import phase",
+    "category": "known_bug",
+    "keywords": ["MariaDB", "physical import", "import phase stuck", "no progress", "failed to parse dumpling metadata", "binlog position", "metadata parse"],
+    "description": "When using MariaDB as upstream with DM Cloud physical import, the import phase hangs indefinitely with no progress. TiDB Cloud DM UI has no MariaDB option, so users select MySQL. DM then fails to parse dumpling metadata because MariaDB's binlog format (GTID with domain-server structure) differs from MySQL's. The error 'failed to parse dumpling metadata' appears in dm-worker logs but the task appears stuck rather than surfacing an explicit error.",
+    "workaround": "Check dm-worker logs for 'failed to parse dumpling metadata'. If upstream is MariaDB, use logical import mode instead of physical import, or upgrade DM to a version with the fix.",
+    "source_ticket": "TCOC-1597"
+  },
+  {
+    "name": "Cloud DM import appears stuck during load stage but is actually transitioning",
+    "category": "limitation",
+    "keywords": ["import stuck", "no progress", "heartbeat success", "load stage", "import service", "Lightning", "tiflow executor", "Error 1129", "flush-hosts", "host blocked"],
+    "description": "Cloud DM uses a separate import service (TiDB Lightning) for the load stage. During transition between 'prepared' and 'running' states, tiflow executor logs only show heartbeat messages with no import progress, making it appear stuck. Executor logs do not contain import service logs (separate pods). Additionally, if source MySQL accumulates too many failed connections from DM host, MySQL Error 1129 blocks the host entirely.",
+    "workaround": "To verify import is not stuck: check tiflow-master logs for 'job master finished' and EventCenter for import state transitions — do not rely on tiflow executor logs during load stage. For Error 1129: run 'mysqladmin flush-hosts' on source MySQL, or increase max_connect_errors.",
+    "source_ticket": "TCOC-2000"
+  },
+  {
+    "name": "Empty sql-pattern string in binlog event filter matches all SQL and silently skips DDLs",
+    "category": "known_bug",
+    "keywords": ["DDL skipped", "sql-pattern", "filter", "binlog event filter", "track skipped ddl", "empty string pattern", "action Ignore", "DDL not replicated"],
+    "description": "When a DM binlog event filter rule has sql-pattern set to [''] (a list containing an empty string) with action Ignore, the empty string matches ALL SQL statements for the matched schema/table. All DDLs are silently skipped. The only indicator is a WARN log 'track skipped ddl and return empty string' in dm-worker. This differs from sql-pattern: [] (empty list) or omitting the field, which match nothing.",
+    "workaround": "Remove sql-pattern field entirely or set to empty list (sql-pattern: []). To apply config changes: use stop-task + start-task (not pause/resume). Verify active config by checking dm-worker log for 'subtask created' entry.",
+    "source_ticket": "GTOC-7831"
+  },
+  {
+    "name": "DM failover overlap window causes silent DML loss during network partition",
+    "category": "known_bug",
+    "keywords": ["network partition", "failover", "data mismatch", "lost DML", "deadlock", "Error 1213", "dual worker", "overlap window", "checkpoint rollback", "rebind", "sync-diff", "chaos"],
+    "description": "During network partition or worker failover, DM master may rebind a source to a new worker while the old worker still runs. Two workers concurrently replay overlapping binlog ranges. The old worker hits deadlocks (Error 1213), rolls back its in-memory checkpoint, and the DMLs in the rolled-back range are permanently lost — neither worker replays them. Results in silent data inconsistency detectable only by sync-diff.",
+    "workaround": "Run sync-diff after any chaos/failover event to detect mismatches. Use sync-diff fix SQLs to repair downstream. A code-level fix requires workers to verify keepalive before checkpoint flush and fatal-exit if persisted checkpoint has advanced beyond in-memory.",
+    "source_ticket": "GTOC-8220"
+  },
+  {
+    "name": "DM Worker Suicide due to dm-master heartbeat timeout",
+    "category": "known_bug",
+    "keywords": ["ErrWorkerSuicide", "worker has committed suicide", "master having timed out", "dataflow-engine-job-manager", "heartbeat timeout", "dm-master restart", "DM task failed"],
+    "description": "DM workers send heartbeats to dm-master. When dm-master becomes unresponsive (resource pressure, crash, network), workers detect timeout and self-terminate with error '[DFLOW:ErrWorkerSuicide] worker has committed suicide due to master having timed out'. DM tasks enter Failed state. Can be a recurring issue if dm-master instability is not addressed.",
+    "workaround": "Restart dm-master pod, then connect to metadb to clear error state. SOP: (1) find namespace/pod, (2) restart dm-master pod, (3) clear errors in metadb. DM tasks recover automatically after. If recurring, investigate dm-master resource limits and node health.",
+    "source_ticket": "TCOC-2685"
+  }
+]
